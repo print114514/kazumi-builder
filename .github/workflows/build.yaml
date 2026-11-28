@@ -40,37 +40,58 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Checkout upstream source (sparse)
-        if: steps.built.outputs.skip == 'false'
-        uses: actions/checkout@v4
-        with:
-          repository: Predidit/Kazumi
-          ref: ${{ steps.upstream.outputs.tag }}
-          path: kazumi-source
-          sparse-checkout: |
-            /*
-            !/ios
-            !/macos
-            !/windows
-            !/linux
-            !/web
-            !/docs
-            !/screenshots
-            !/fastlane
-          sparse-checkout-cone-mode: false
+        :osote:注入签名配置的步骤outputs.skip == 'false'
+        working-directory: kazumi-source/android
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          # 1. 还原 .jks 文件
+          echo "$KEYSTORE_B64" | base64 --decode > app/kazumi.jks
+          
+          # 2. 生成 key.properties
+          cat <<EOF > key.properties
+          storePassword=$STORE_PASS
+          keyPassword=$KEY_PASS
+          keyAlias=$KEY_ALIAS
+          storeFile=kazumi.jks
+          EOF
+          
+          # 3. 使用 Python 自动修改 build.gradle，挂载签名配置
+          python3 - <<'PYEOF'
+          import os
+          path = 'app/build.gradle'
+          with open(path, 'r') as f:
+              content = f.read()
 
-      - name: Set up JDK 21
-        if: steps.built.outputs.skip == 'false'
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - name: Set up Flutter
-        if: steps.built.outputs.skip == 'false'
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
+          # 读取 properties 的代码，放在文件头部
+          header = """
+          def keystoreProperties = new Properties()
+          def keystorePropertiesFile = rootProject.file('key.properties')
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+          }
+          """
+          
+          # 注入签名配置块
+          signingConfig = """
+          signingConfigs {
+              release {
+                  keyAlias keystoreProperties['keyAlias']
+                  keyPassword keystoreProperties['keyPassword']
+                  storeFile file(keystoreProperties['storeFile'])
+                  storePassword keystoreProperties['storePassword']
+              }
+          """
+          # 替换默认的 debug 签名为 release
+          content = content.replace("signingConfigs {", signingConfig)
+          content = content.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
+          
+          with open(path, 'w') as f:
+              f.write(header + content)
+          PYEOF
 
       - name: Build APK (armbi)
         id: build_apks
@@ -82,7 +103,7 @@ jobs:
           mkdir -p ../output
           rm -f ../build.log
           
-          # 注入代码：强行禁用所有 Lint 任务
+          # 禁用 lint
           echo -e "\nallprojects { tasks.matching { it.name.toLowerCase().contains('lint') }.configureEach { enabled = false } }" >> android/build.gradle
           sed -i 's/android {/android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }/g' android/app/build.gradle
           
@@ -91,7 +112,7 @@ jobs:
           echo "=== Running flutter pub get ===" | tee -a ../build.log
           flutter pub get 2>&1 | tee -a ../build.log
           
-          echo "=== Building armbi APK ===" | tee -a ../build.log
+          echo "=== Building armbi APK (Signed) ===" | tee -a ../build.log
           flutter build apk --release --target-platform android-arm 2>&1 | tee -a ../build.log
           cp build/app/outputs/flutter-apk/app-release.apk "../output/kazumi-${TS}-armbi.apk"
 
@@ -107,25 +128,21 @@ jobs:
         run: |
           for f in kazumi-*.apk; do
             sha256sum "$f" | awk '{print $1}' > "${f}.sha256"
-          done
+         done
           ls -la
 
-      - name: Publish Release (Success)
-        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
+      - name: Publish Relea.blt.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.upstream.outputs.tag }}
-          name: Kazumi ${{ steps.upstream.outputs.tag }}
-          body: ${{ steps.upstream.outputs.body }}
+          tag_ntr.outputs.tag }}
+          bodam.outputs.body }}
           files: |
             output/*.apk
             output/*.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish Pre-Release (Failure)
-        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
-        uses: softprops/action-gh-release@v2
+      - name: Publish Pre-Releasioelease@v2
         with:
           tag_name: ${{ steps.upstream.outputs.tag }}-failed
           name: Kazumi ${{ steps.upstream.outputs.tag }} (Build Failed)
