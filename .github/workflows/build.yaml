@@ -40,7 +40,43 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Checkout upstream source (sparse)
-        :osote:注入签名配置的步骤outputs.skip == 'false'
+        if: steps.built.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          repository: Predidit/Kazumi
+          ref: ${{ steps.upstream.outputs.tag }}
+          path: kazumi-source
+          sparse-checkout: |
+            /*
+            !/ios
+            !/macos
+            !/windows
+            !/linux
+            !/web
+            !/docs
+            !/screenshots
+            !/fastlane
+          sparse-checkout-cone-mode: false
+
+      - name: Set up JDK 21
+        if: steps.built.outputs.skip == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Flutter
+        if: steps.built.outputs.skip == 'false'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # ==========================================
+      # 注入签名配置的步骤
+      # ==========================================
+      - name: Inject Keystore and Signing Config
+        if: steps.built.outputs.skip == 'false'
         working-directory: kazumi-source/android
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -128,21 +164,25 @@ jobs:
         run: |
           for f in kazumi-*.apk; do
             sha256sum "$f" | awk '{print $1}' > "${f}.sha256"
-         done
+          done
           ls -la
 
-      - name: Publish Relea.blt.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
+      - name: Publish Release (Success)
+        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
         uses: softprops/action-gh-release@v2
         with:
-          tag_ntr.outputs.tag }}
-          bodam.outputs.body }}
+          tag_name: ${{ steps.upstream.outputs.tag }}
+          name: Kazumi ${{ steps.upstream.outputs.tag }}
+          body: ${{ steps.upstream.outputs.body }}
           files: |
             output/*.apk
             output/*.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish Pre-Releasioelease@v2
+      - name: Publish Pre-Release (Failure)
+        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.upstream.outputs.tag }}-failed
           name: Kazumi ${{ steps.upstream.outputs.tag }} (Build Failed)
