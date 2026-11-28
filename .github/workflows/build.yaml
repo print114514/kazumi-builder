@@ -3,7 +3,7 @@ name: Build and Release Kazumi (armbi)
 on:
   schedule:
     - cron: "0 */2 * * *"
-  workflow_dispatch:
+  workflow_dispatch: # 手动触发
 
 permissions:
   contents: write
@@ -27,20 +27,33 @@ jobs:
           echo "$RESP" | jq -r '.body // ""' >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
-      - name: Check if this tag was already built
-        id: built
+      - name: Determine Target Tag and Check
+        id: target
         run: |
-          if gh release view "${{ steps.upstream.outputs.tag }}" >/dev/null 2>&1; then
-            echo "Release ${{ steps.upstream.outputs.tag }} already exists. Skipping."
-            echo "skip=true" >> $GITHUB_OUTPUT
-          else
+          UPSTREAM_TAG="${{ steps.upstream.outputs.tag }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            # 手动触发：强制构建，加后缀和随机数
+            RAND=$RANDOM
+            FINAL_TAG="${UPSTREAM_TAG}-noauto-${RAND}"
+            echo "Manual trigger detected. Forcing build. Target tag: $FINAL_TAG"
             echo "skip=false" >> $GITHUB_OUTPUT
+            echo "final_tag=$FINAL_TAG" >> $GITHUB_OUTPUT
+          else
+            # 定时触发：检查是否已存在
+            echo "Scheduled trigger detected."
+            echo "final_tag=$UPSTREAM_TAG" >> $GITHUB_OUTPUT
+            if gh release view "$UPSTREAM_TAG" >/dev/null 2>&1; then
+              echo "Release $UPSTREAM_TAG already exists. Skipping."
+              echo "skip=true" >> $GITHUB_OUTPUT
+            else
+              echo "skip=false" >> $GITHUB_OUTPUT
+            fi
           fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Checkout upstream source (sparse)
-        if: steps.built.outputs.skip == 'false'
+        if: steps.target.outputs.skip == 'false'
         uses: actions/checkout@v4
         with:
           repository: Predidit/Kazumi
@@ -59,24 +72,21 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Set up JDK 21
-        if: steps.built.outputs.skip == 'false'
+        if: steps.target.outputs.skip == 'false'
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
       - name: Set up Flutter
-        if: steps.built.outputs.skip == 'false'
+        if: steps.target.outputs.skip == 'false'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      # ==========================================
-      # 注入签名配置的步骤
-      # ==========================================
       - name: Inject Keystore and Signing Config
-        if: steps.built.outputs.skip == 'false'
+        if: steps.target.outputs.skip == 'false'
         working-directory: kazumi-source/android
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -84,10 +94,8 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASS: ${{ secrets.KEY_PASSWORD }}
         run: |
-          # 1. 还原 .jks 文件
           echo "$KEYSTORE_B64" | base64 --decode > app/kazumi.jks
           
-          # 2. 生成 key.properties
           cat <<EOF > key.properties
           storePassword=$STORE_PASS
           keyPassword=$KEY_PASS
@@ -95,25 +103,22 @@ jobs:
           storeFile=kazumi.jks
           EOF
           
-          # 3. 使用 Python 自动修改 build.gradle，挂载签名配置
           python3 - <<'PYEOF'
-          import os
+          import re
           path = 'app/build.gradle'
           with open(path, 'r') as f:
               content = f.read()
-
-          # 读取 properties 的代码，放在文件头部
-          header = """
+          properties_loader = """
           def keystoreProperties = new Properties()
           def keystorePropertiesFile = rootProject.file('key.properties')
           if (keystorePropertiesFile.exists()) {
               keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
           }
+
+          android {
           """
-          
-          # 注入签名配置块
-          signingConfig = """
-          signingConfigs {
+          content = content.replace("android {", properties_loader, 1)
+          release_config = """
               release {
                   keyAlias keystoreProperties['keyAlias']
                   keyPassword keystoreProperties['keyPassword']
@@ -121,17 +126,15 @@ jobs:
                   storePassword keystoreProperties['storePassword']
               }
           """
-          # 替换默认的 debug 签名为 release
-          content = content.replace("signingConfigs {", signingConfig)
+          content = content.replace("signingConfigs {", "signingConfigs {" + release_config, 1)
           content = content.replace("signingConfig signingConfigs.debug", "signingConfig signingConfigs.release")
-          
           with open(path, 'w') as f:
-              f.write(header + content)
+              f.write(content)
           PYEOF
 
       - name: Build APK (armbi)
         id: build_apks
-        if: steps.built.outputs.skip == 'false'
+        if: steps.target.outputs.skip == 'false'
         continue-on-error: true
         working-directory: kazumi-source
         run: |
@@ -139,7 +142,6 @@ jobs:
           mkdir -p ../output
           rm -f ../build.log
           
-          # 禁用 lint
           echo -e "\nallprojects { tasks.matching { it.name.toLowerCase().contains('lint') }.configureEach { enabled = false } }" >> android/build.gradle
           sed -i 's/android {/android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }/g' android/app/build.gradle
           
@@ -153,13 +155,13 @@ jobs:
           cp build/app/outputs/flutter-apk/app-release.apk "../output/kazumi-${TS}-armbi.apk"
 
       - name: Prepare error log on failure
-        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
+        if: steps.target.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
         run: |
           mkdir -p output
           cp build.log output/error.log || echo "Log file not found" > output/error.log
 
       - name: Generate SHA256 for each APK
-        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
+        if: steps.target.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
         working-directory: output
         run: |
           for f in kazumi-*.apk; do
@@ -168,11 +170,12 @@ jobs:
           ls -la
 
       - name: Publish Release (Success)
-        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
+        if: steps.target.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.upstream.outputs.tag }}
-          name: Kazumi ${{ steps.upstream.outputs.tag }}
+          # 使用我们前面生成的 final_tag
+          tag_name: ${{ steps.target.outputs.final_tag }}
+          name: Kazumi ${{ steps.target.outputs.final_tag }}
           body: ${{ steps.upstream.outputs.body }}
           files: |
             output/*.apk
@@ -181,11 +184,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish Pre-Release (Failure)
-        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
+        if: steps.target.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.upstream.outputs.tag }}-failed
-          name: Kazumi ${{ steps.upstream.outputs.tag }} (Build Failed)
+          tag_name: ${{ steps.target.outputs.final_tag }}-failed
+          name: Kazumi ${{ steps.target.outputs.final_tag }} (Build Failed)
           prerelease: true
           body: |
             <h1>⚠️ 此版本构建失败 ⚠️</h1>
