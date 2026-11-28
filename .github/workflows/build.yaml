@@ -1,4 +1,4 @@
-name: Build and Release Kazumi (armbi & x86)
+name: Build and Release Kazumi (armbi)
 
 on:
   schedule:
@@ -72,7 +72,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Build APKs
+      - name: Build APK (armbi)
         id: build_apks
         if: steps.built.outputs.skip == 'false'
         continue-on-error: true
@@ -82,9 +82,7 @@ jobs:
           mkdir -p ../output
           rm -f ../build.log
           
-          # =======================================================
-          # 注入代码：强行禁用所有 Lint 任务，防止那个弱智 Lint Bug 报错
-          # =======================================================
+          # 注入代码：强行禁用所有 Lint 任务
           echo -e "\nallprojects { tasks.matching { it.name.toLowerCase().contains('lint') }.configureEach { enabled = false } }" >> android/build.gradle
           sed -i 's/android {/android {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }/g' android/app/build.gradle
           
@@ -96,10 +94,6 @@ jobs:
           echo "=== Building armbi APK ===" | tee -a ../build.log
           flutter build apk --release --target-platform android-arm 2>&1 | tee -a ../build.log
           cp build/app/outputs/flutter-apk/app-release.apk "../output/kazumi-${TS}-armbi.apk"
-          
-          echo "=== Building x86 APK ===" | tee -a ../build.log
-          flutter build apk --release --target-platform android-x86 2>&1 | tee -a ../build.log
-          cp build/app/outputs/flutter-apk/app-release.apk "../output/kazumi-${TS}-x86.apk"
 
       - name: Prepare error log on failure
         if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
