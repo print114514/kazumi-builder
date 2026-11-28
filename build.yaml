@@ -1,0 +1,150 @@
+name: Build and Release Kazumi (armbi & x86)
+
+on:
+  schedule:
+    # 每 2 小时运行一次
+    - cron: "0 */2 * * *"
+  workflow_dispatch: # 支持手动触发
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Get latest upstream release info
+        id: upstream
+        run: |
+          RESP=$(curl -s https://api.github.com/repos/Predidit/Kazumi/releases/latest)
+          TAG=$(echo "$RESP" | jq -r .tag_name)
+          echo "Latest upstream release: $TAG"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "body<<EOF" >> $GITHUB_OUTPUT
+          echo "$RESP" | jq -r '.body // ""' >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Check if this tag was already built
+        id: built
+        run: |
+          # 如果当前仓库已经存在同名 Release（说明成功过了），则跳过
+          if gh release view "${{ steps.upstream.outputs.tag }}" >/dev/null 2>&1; then
+            echo "Release ${{ steps.upstream.outputs.tag }} already exists. Skipping."
+            echo "skip=true" >> $GITHUB_OUTPUT
+          else
+            echo "skip=false" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout upstream source (sparse)
+        if: steps.built.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          repository: Predidit/Kazumi
+          ref: ${{ steps.upstream.outputs.tag }}
+          path: kazumi-source
+          # 剔除无用目录，仅保留构建 Android 所需的文件
+          sparse-checkout: |
+            /*
+            !/ios
+            !/macos
+            !/windows
+            !/linux
+            !/web
+            !/docs
+            !/screenshots
+            !/fastlane
+          sparse-checkout-cone-mode: false
+
+      - name: Set up JDK 17
+        if: steps.built.outputs.skip == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Set up Flutter
+        if: steps.built.outputs.skip == 'false'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build APKs
+        id: build_apks
+        if: steps.built.outputs.skip == 'false'
+        continue-on-error: true # 关键：即使构建失败也继续往下走，以便发 pre-release
+        working-directory: kazumi-source
+        run: |
+          set -o pipefail
+          mkdir -p ../output
+          rm -f ../build.log
+          
+          TS=$(date +'%Y.%m.%d.%H.%M')
+          
+          echo "=== Running flutter pub get ===" | tee -a ../build.log
+          flutter pub get 2>&1 | tee -a ../build.log
+          
+          echo "=== Building armbi APK ===" | tee -a ../build.log
+          flutter build apk --release --target-platform android-arm 2>&1 | tee -a ../build.log
+          cp build/app/outputs/flutter-apk/app-release.apk "../output/kazumi-${TS}-armbi.apk"
+          
+          echo "=== Building x86 APK ===" | tee -a ../build.log
+          flutter build apk --release --target-platform android-x86 2>&1 | tee -a ../build.log
+          cp build/app/outputs/flutter-apk/app-release.apk "../output/kazumi-${TS}-x86.apk"
+
+      - name: Prepare error log on failure
+        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
+        run: |
+          mkdir -p output
+          # 如果日志存在就复制，不存在就写个空文件避免 action 报错
+          cp build.log output/error.log || echo "Log file not found" > output/error.log
+
+      - name: Generate SHA256 for each APK
+        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
+        working-directory: output
+        run: |
+          for f in kazumi-*.apk; do
+            sha256sum "$f" | awk '{print $1}' > "${f}.sha256"
+          done
+          ls -la
+
+      - name: Publish Release (Success)
+        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.upstream.outputs.tag }}
+          name: Kazumi ${{ steps.upstream.outputs.tag }}
+          body: ${{ steps.upstream.outputs.body }}
+          files: |
+            output/*.apk
+            output/*.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish Pre-Release (Failure)
+        if: steps.built.outputs.skip == 'false' && steps.build_apks.outcome == 'failure'
+        uses: softprops/action-gh-release@v2
+        with:
+          # Tag 加上 -failed 后缀，防止覆盖正常构建，且允许下次定时任务继续重试
+          tag_name: ${{ steps.upstream.outputs.tag }}-failed
+          name: Kazumi ${{ steps.upstream.outputs.tag }} (Build Failed)
+          prerelease: true
+          body: |
+            <h1>⚠️ 此版本构建失败 ⚠️</h1>
+            
+            本次构建未能成功生成 APK，请下载附带的 `error.log` 日志文件定位问题。
+            
+            ---
+            
+            **原仓库更新日志：**
+            
+            ${{ steps.upstream.outputs.body }}
+          files: output/error.log
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
